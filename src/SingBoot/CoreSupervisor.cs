@@ -211,21 +211,22 @@ public sealed class CoreSupervisor : IDisposable
         if (_state is CoreState.Starting or CoreState.Stopping || (restart && startRequest is null))
             throw new InvalidOperationException("The core is not ready for an update.");
 
-        if (restart)
-            DoStopGraceful();
+        if (restart && !DoStopGraceful())
+            throw new IOException("Unable to confirm that sing-box exited. The update was cancelled.");
         try
         {
             ThrowIfUpdateCancelled(token);
-            package.Install();
+            package.Install(token);
             if (restart)
                 StartAndWaitForRunning(startRequest!, token);
             ThrowIfUpdateCancelled(token);
         }
         catch (Exception updateError)
         {
-            DoStopGraceful();
             try
             {
+                if (!DoStopGraceful())
+                    throw new IOException("Unable to confirm that the updated sing-box exited. The previous files are in the .bak backups.");
                 package.Rollback();
                 if (restart && !token.IsCancellationRequested && Volatile.Read(ref _shutdownRequested) == 0)
                     StartAndWaitForRunning(startRequest!, token);
@@ -266,7 +267,8 @@ public sealed class CoreSupervisor : IDisposable
 
     private void DoStart(CoreStartRequest request)
     {
-        DoStopGraceful(notifyStopped: false);
+        if (!DoStopGraceful(notifyStopped: false))
+            return;
         ClearCapturedStderr();
         SetStateAndNotify(CoreState.Starting);
         _currentCoreDisplayName = request.DisplayName;
@@ -443,35 +445,35 @@ public sealed class CoreSupervisor : IDisposable
         }
     }
 
-    private void DoStopGraceful(bool notifyStopped = true)
+    private bool DoStopGraceful(bool notifyStopped = true)
     {
         if (_processHandle == IntPtr.Zero)
-            return;
+            return true;
 
+        var previousState = _state;
         SetStateAndNotify(CoreState.Stopping);
-        var kill = true;
-
-        if (SendCtrlC(_processId))
-        {
-            if (NativeMethods.WaitForSingleObject(_processHandle, 10_000) != NativeMethods.WAIT_TIMEOUT)
-                kill = false;
-        }
-
-        if (kill)
+        var exited = SendCtrlC(_processId) &&
+            NativeMethods.WaitForSingleObject(_processHandle, 10_000) == NativeMethods.WAIT_OBJECT_0;
+        if (!exited)
         {
             NativeMethods.TerminateProcess(_processHandle, 1);
-            var waitResult = NativeMethods.WaitForSingleObject(_processHandle, 1000);
-            if (waitResult == NativeMethods.WAIT_FAILED)
+            var waitResult = NativeMethods.WaitForSingleObject(_processHandle, 3000);
+            if (waitResult != NativeMethods.WAIT_OBJECT_0)
             {
-                var error = new Win32Exception(Marshal.GetLastWin32Error());
+                var detail = waitResult == NativeMethods.WAIT_FAILED
+                    ? new Win32Exception(Marshal.GetLastWin32Error()).Message
+                    : "Timed out waiting for the process to exit.";
+                SetStateAndNotify(previousState);
                 RaiseEvent(new CoreEvent(CoreEventKind.Error, _state,
-                    $"Unable to wait for {_currentCoreDisplayName} to terminate: {error.Message}"));
+                    $"Unable to stop {_currentCoreDisplayName}: {detail}"));
+                return false;
             }
         }
 
         CleanupProcess();
         if (notifyStopped)
             SetStateAndNotify(CoreState.Stopped);
+        return true;
     }
 
     private static bool SendCtrlC(uint processId)

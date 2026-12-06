@@ -148,7 +148,7 @@ Stopped → Starting → Running → Stopping → Stopped
 
 「Update sing-box」查询 SagerNet/sing-box 的最新稳定发布，按完整文件名选择标准 Windows x64 ZIP。下载到部署目录的临时子目录后，先验证 GitHub 发布的 SHA-256，再检查暂存核心的 `version` 输出。
 
-`CoreSupervisor` 在线程队列中执行停核、替换、重启和失败恢复。每个被替换的运行文件都有同名 `.bak` 备份。此前正在运行的核心沿用已加载的配置，启动宽限期通过后才报告更新成功。更新操作与托盘的启停及配置更新互斥。
+`CoreSupervisor` 在线程队列中执行停核、替换、重启和失败恢复，确认受管进程退出后才替换文件。每个被替换的运行文件都有同名 `.bak` 备份。替换和恢复时遇到 Windows 文件共享冲突或锁冲突会短暂重试，失败时报告涉及的文件名。此前正在运行的核心沿用已加载的配置，启动宽限期通过后才报告更新成功。更新操作与托盘的启停及配置更新互斥。
 
 ### JsonHelper.cs - JSONC 规范化
 

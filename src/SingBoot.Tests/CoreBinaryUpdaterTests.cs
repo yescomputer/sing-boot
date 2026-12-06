@@ -171,6 +171,39 @@ public sealed class CoreBinaryUpdaterTests
     }
 
     [TestMethod]
+    public async Task RunningCoreUpdateWaitsForTemporaryDllLockAfterStop()
+    {
+        using var directory = new TestDirectory();
+        var exe = Path.Combine(directory.Path, "sing-box.exe");
+        StubSingBox.Compile(exe);
+        var dll = directory.WriteFile("libcronet.dll", "old DLL");
+        directory.WriteFile("config.json", Config);
+        using var app = CreateApp(directory);
+        await StartCoreAsync(app);
+        using var locked = File.Open(dll, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var github = new ReleaseHandler(BuildArchive(CompileCandidate(directory)));
+        var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.OnCoreEvent += evt =>
+        {
+            if (evt.Kind == CoreEventKind.StateChanged && evt.State == CoreState.Stopped)
+                stopped.TrySetResult(true);
+        };
+
+        var update = app.UpdateCoreAsync(CancellationToken.None, github);
+        Assert.AreSame(stopped.Task, await Task.WhenAny(stopped.Task, update, Task.Delay(TimeSpan.FromSeconds(10))));
+        // Keep the lock through the first replacement attempt after the process exits.
+        await Task.WhenAny(update, Task.Delay(600));
+        locked.Dispose();
+
+        StringAssert.Contains(await update, "Updated sing-box");
+        Assert.IsTrue(app.IsRunning);
+        Assert.AreEqual("new DLL", File.ReadAllText(dll));
+        Assert.AreEqual("old DLL", File.ReadAllText(dll + ".bak"));
+        CollectionAssert.AreEqual(UpdatedLaunches, File.ReadAllLines(Path.Combine(directory.Path, "versions.log")));
+        AssertNoStagingDirectory(directory);
+    }
+
+    [TestMethod]
     public async Task FailureReplacingExecutableRollsBackAlreadyInstalledDll()
     {
         using var directory = new TestDirectory();
@@ -181,7 +214,8 @@ public sealed class CoreBinaryUpdaterTests
         using var app = CreateApp(directory);
         using var github = new ReleaseHandler(BuildArchive(CompileCandidate(directory)));
         using var locked = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
-        await Assert.ThrowsExactlyAsync<IOException>(() => app.UpdateCoreAsync(CancellationToken.None, github));
+        var error = await Assert.ThrowsExactlyAsync<IOException>(() => app.UpdateCoreAsync(CancellationToken.None, github));
+        StringAssert.Contains(error.Message, "sing-box.exe");
         CollectionAssert.AreEqual(original, File.ReadAllBytes(exe));
         Assert.AreEqual("old DLL", File.ReadAllText(dll));
         AssertNoStagingDirectory(directory);

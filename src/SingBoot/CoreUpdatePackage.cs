@@ -1,9 +1,15 @@
+using System.Diagnostics;
 using System.IO.Compression;
 
 namespace SingBoot;
 
 internal sealed class CoreUpdatePackage : IDisposable
 {
+    private const int SharingViolation = unchecked((int)0x80070020);
+    private const int LockViolation = unchecked((int)0x80070021);
+    private const int LockRetryIntervalMs = 200;
+    private static readonly TimeSpan LockRetryTimeout = TimeSpan.FromSeconds(4);
+
     // Install the executable last so its companion DLL is in place when it starts.
     private static readonly string[] RuntimeFiles = ["libcronet.dll", CoreDiscovery.SingBoxExecutableName];
     private readonly string _baseDirectory;
@@ -54,7 +60,7 @@ internal sealed class CoreUpdatePackage : IDisposable
             throw new InvalidDataException("The sing-box package is incomplete.");
     }
 
-    public void Install()
+    public void Install(CancellationToken token)
     {
         foreach (var name in RuntimeFiles)
         {
@@ -63,10 +69,13 @@ internal sealed class CoreUpdatePackage : IDisposable
                 continue;
             var destination = Path.Combine(_baseDirectory, name);
             var hadOriginal = File.Exists(destination);
-            if (hadOriginal)
-                File.Replace(staged, destination, destination + ".bak", ignoreMetadataErrors: true);
-            else
-                File.Move(staged, destination);
+            RunFileOperation("install", name, () =>
+            {
+                if (hadOriginal)
+                    File.Replace(staged, destination, destination + ".bak", ignoreMetadataErrors: true);
+                else
+                    File.Move(staged, destination);
+            }, token);
             _installed.Add((destination, hadOriginal));
         }
     }
@@ -79,18 +88,43 @@ internal sealed class CoreUpdatePackage : IDisposable
             var (destination, hadOriginal) = _installed[i];
             try
             {
-                if (hadOriginal)
-                    File.Replace(destination + ".bak", destination, null, ignoreMetadataErrors: true);
-                else
-                    File.Delete(destination);
+                RunFileOperation("restore", Path.GetFileName(destination), () =>
+                {
+                    if (hadOriginal)
+                        File.Replace(destination + ".bak", destination, null, ignoreMetadataErrors: true);
+                    else
+                        File.Delete(destination);
+                }, CancellationToken.None);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                errors.Add($"{Path.GetFileName(destination)}: {ex.Message}");
+                errors.Add(ex.Message);
             }
         }
         if (errors.Count > 0)
             throw new IOException(string.Join(Environment.NewLine, errors));
+    }
+
+    private static void RunFileOperation(string operation, string fileName, Action action, CancellationToken token)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                action();
+                return;
+            }
+            catch (IOException ex) when ((ex.HResult is SharingViolation or LockViolation) && elapsed.Elapsed < LockRetryTimeout)
+            {
+                token.WaitHandle.WaitOne(LockRetryIntervalMs);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new IOException($"Unable to {operation} {fileName}: {ex.Message}", ex);
+            }
+        }
     }
 
     public void Dispose()
